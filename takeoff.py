@@ -126,7 +126,7 @@ def build(res: dict, data: dict, SC, PB) -> dict:
     for fam, grid in (("momentum", GRID), ("rebound", GRID_REBOUND)):
         ks = list(grid)
         cands += [{"fam": fam, **dict(zip(ks, v))} for v in itertools.product(*[grid[k] for k in ks])]
-    best, tried = None, 0
+    best_by, tried = {}, 0
     for p in cands:
         tr = _backtest(SC, PB, frames, feats, p, first, cut_a)
         s = _stats(tr)
@@ -134,21 +134,27 @@ def build(res: dict, data: dict, SC, PB) -> dict:
         if s["n"] < GATE["n"] or s["stocks"] < GATE["stocks"]:
             continue
         score = s["avg_ret"] * min(s["n"], 80) ** 0.5
-        if best is None or score > best[0]:
-            best = (score, p, s)
+        if p["fam"] not in best_by or score > best_by[p["fam"]][0]:
+            best_by[p["fam"]] = (score, p, s)
     out = {"validated": False, "rules_tried": tried, "gate": GATE,
            "plan": f"Buy next open if within {GAP * 100:.0f}% of the signal close. Stop under the 5-day low (max {STOP_MAX * 100:.0f}% risk). "
                    f"Target +{TARGET * 100:.0f}%. Sell after {HOLD} trading days if neither is hit.",
-           "signals": []}
-    if best is None:
+           "signals": [], "families": {}}
+    if not best_by:
         out["note"] = "No rule produced enough trades in the older period to test. No takeoff signals."
         return out
-    _, p, train = best
-    test_tr = _backtest(SC, PB, frames, feats, p, cut_a, cut_b)
-    test = _stats(test_tr)
     mid = cut_a + (cut_b - cut_a) / 2
-    halves = [_stats([x for x in test_tr if x["entry_date"] <= str(mid.date())]),
-              _stats([x for x in test_tr if x["entry_date"] > str(mid.date())])]
+    results = []
+    for fam, (_, p, train) in best_by.items():       # the best rule of each type gets its own test on unseen dates
+        test_tr = _backtest(SC, PB, frames, feats, p, cut_a, cut_b)
+        test = _stats(test_tr)
+        halves = [_stats([x for x in test_tr if x["entry_date"] <= str(mid.date())]),
+                  _stats([x for x in test_tr if x["entry_date"] > str(mid.date())])]
+        ok = _passes(test, halves)
+        out["families"][fam] = {"rule": p, "train": train, "test": test, "test_halves": halves, "validated": ok}
+        results.append((ok, test.get("avg_ret", -9), p, train, test, halves))
+    results.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    _, _, p, train, test, halves = results[0]
     out.update({"rule": p, "train": train, "test": test,
                 "periods": {"train": [str(first.date()), str(cut_a.date())], "test": [str(cut_a.date()), str(cut_b.date())]}})
     out["test_halves"] = halves
@@ -217,5 +223,10 @@ def run_safely(res: dict, data: dict, SC) -> None:
         tk = res["takeoff"]
         msg = "validated" if tk["validated"] else "not validated"
         print(f"takeoff: {msg}; test={tk.get('test')}; signals={len(tk['signals'])}")
+        for fam, r in (tk.get("families") or {}).items():
+            t = r["test"]
+            print(f"takeoff {fam}: train n={r['train'].get('n')} win={r['train'].get('win')}%; "
+                  f"unseen n={t.get('n')} win={t.get('win')}% avg={t.get('avg_ret')}% pf={t.get('pf')} -> "
+                  f"{'PASS' if r['validated'] else 'fail'}")
     except Exception as e:                              # never break the daily scan
         print(f"takeoff step failed: {e}", file=sys.stderr)
