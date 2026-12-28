@@ -309,6 +309,7 @@ def backtest_all(frames: dict, SC, cfg: dict) -> dict:
             stop = max(d["low"].iat[i] - SC.tick_size(d["low"].iat[i]), e * 0.96)
             res = _sim(d, i, stop, e + 1.5 * (e - stop), 3, cost * 0.8, gap_max=0.02)
             if res and res["status"] == "closed":
+                res["regime_on"] = _regime_on(SC, d, i)
                 out["contra"].append(res)
                 nxt = res["exit_i"]
         # mid: entry next open, stop = max(EMA50*0.97, close-3ATR), trail exit on close < EMA50, max 90 days
@@ -323,6 +324,7 @@ def backtest_all(frames: dict, SC, cfg: dict) -> dict:
                 continue
             res = _sim(d, i, stop, None, 90, cost, trail_col="ema50")
             if res and res["status"] == "closed":
+                res["regime_on"] = _regime_on(SC, d, i)
                 out["mid"].append(res)
                 nxt = res["exit_i"]
         # long: buy the pullback to a rising 200-day EMA, hold up to 250 days, exit on a 15% break below it
@@ -333,9 +335,30 @@ def backtest_all(frames: dict, SC, cfg: dict) -> dict:
                 continue
             res = _sim(d, i, None, None, 250, cost, hard_exit_col="ema200", hard_exit_mult=0.85)
             if res and res["status"] == "closed":
+                res["regime_on"] = _regime_on(SC, d, i)
                 out["long"].append(res)
                 nxt = res["exit_i"]
-    return {k: _stats(v) for k, v in out.items()}
+    result = {}
+    for k, v in out.items():
+        st = _stats(v)
+        for nm, flag in (("healthy", True), ("weak", False)):
+            sub = _stats([x for x in v if x["regime_on"] == flag])
+            st[nm] = {q: sub.get(q) for q in ("n", "win", "avg_ret", "pf")}
+        result[k] = st
+    return result
+
+
+def _regime_on(SC, d, i) -> bool:
+    b = SC.BREADTH.get(d.index[i])
+    return bool(b is None or np.isnan(b) or b >= 45)
+
+
+def regime_ok(stats: dict, risk_on: bool, min_n: int = 30) -> bool:
+    """In a healthy market use the rule as is. In a weak one, only if its weak-market backtest still pays."""
+    if risk_on:
+        return True
+    w = stats.get("weak") or {}
+    return bool((w.get("n") or 0) >= min_n and (w.get("avg_ret") or -9) > 0 and (w.get("pf") or 0) >= 1.2)
 
 
 # --------------------------------------------------------------------------
@@ -439,7 +462,7 @@ def build(res: dict, data: dict, fund: dict, SC) -> dict:
 
     # ---- short term (from the main engine)
     short = []
-    for s in [x for x in res["signals"] if x.get("alert")] + [x for x in res["signals"] if not x.get("alert")]:
+    for s in [x for x in res["signals"] if x.get("alert")]:        # only setups with a proven edge in this market regime
         if len(short) >= 6:
             break
         tb, tags = theme_bonus(s["ticker"])
@@ -527,7 +550,28 @@ def build(res: dict, data: dict, fund: dict, SC) -> dict:
                       "themes": tags, "flow": flows[t], "fundamentals": fbrief(t), "candles": SC.candles(d, 50)})
     longs.sort(key=lambda x: x["score"], reverse=True)
 
+    def theme_key(p):
+        tg = p.get("themes") or []
+        return " > ".join(tg[0]["path"].split(" > ")[:2]) if tg else None
+
     def pack(key, title, desc, rules, picks, stats, extra=None):
+        extra = dict(extra or {})
+        if key != "long" and not regime_ok(stats, risk_on):
+            extra["gated"] = ("Stand aside: the backtest of this rule loses money when the market is weak "
+                              "(few stocks above their 50-day EMA). Names below are a watch list only.")
+            watch_all = picks
+            picks = []
+        else:
+            used, keep, rest = set(), [], []
+            for p in picks:                    # at most one pick per theme in the top 3: correlated bets count once
+                k = theme_key(p)
+                if k is None or k not in used:
+                    keep.append(p)
+                    used.add(k)
+                else:
+                    rest.append(p)
+            picks = keep[:3] + rest + keep[3:]
+            watch_all = None
         for p in picks[:3]:
             p["warrants"] = []
             for w in SC.CFG.get("warrants", []):
@@ -538,8 +582,10 @@ def build(res: dict, data: dict, fund: dict, SC) -> dict:
                     except Exception:
                         pass
         return {"key": key, "title": title, "desc": desc, "rules": rules, "backtest": stats,
-                "picks": picks[:3], "watch": [{k: p[k] for k in ("ticker", "code", "name", "score")} for p in picks[3:8]],
-                "warrant_guide": WARRANT_GUIDE[key], **(extra or {})}
+                "picks": picks[:3],
+                "watch": [{k: p[k] for k in ("ticker", "code", "name", "score")}
+                          for p in (watch_all[:8] if watch_all is not None else picks[3:8])],
+                "warrant_guide": WARRANT_GUIDE[key], **extra}
 
     res["playbook"] = [
         pack("contra", "Contra (T+2)",

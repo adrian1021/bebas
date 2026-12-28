@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
+BREADTH = pd.Series(dtype=float)   # filled by run(): market breadth by date
 CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 S = CFG["strategy"]
 A = CFG["alerts"]
@@ -553,6 +554,17 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
     last_date = max(df.index[-1] for df in data.values())
     core = set(CFG.get("_core") or names)
 
+    # market breadth through history (% of stocks above their 50-day EMA), so every backtest trade
+    # can be tagged "healthy" or "weak" market on its signal day
+    global BREADTH
+    _ab = {}
+    for t, raw in data.items():
+        cc = raw["close"]
+        e50 = ema(cc, 50)
+        _ab[t] = (cc > e50).astype(float).where(cc.rolling(50).count() >= 50)
+    _abdf = pd.DataFrame(_ab)
+    BREADTH = (_abdf.mean(axis=1) * 100).where(_abdf.count(axis=1) >= 30)
+
     for t, raw in data.items():
         d = add_indicators(raw)
         tp, os_, liquid = setups(d)
@@ -590,6 +602,8 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
                     setup = fam
                 res = simulate(d, i, plan)
                 if res["status"] == "closed":
+                    b = BREADTH.get(d.index[i])
+                    res["regime_on"] = bool(b is None or np.isnan(b) or b >= 45)
                     trades[key].append(res)
                     trades_by_setup.setdefault(setup, []).append(res)
                     trades_by_stock.setdefault((t, key), []).append(res)
@@ -646,6 +660,9 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
         st.update({"key": key, "label": PATTERNS[key][0], "direction": "bull", "family": PATTERNS[key][4],
                    "curve": curve(trades[key])})
         st["edge"] = bool(st["n"] >= A["min_trades_for_edge"] and st.get("avg_r", -9) >= A["min_expectancy_r"])
+        for nm, flag in (("healthy", True), ("weak", False)):
+            sub = stats_from([x for x in trades[key] if x["regime_on"] == flag])
+            st[nm] = {k: sub.get(k) for k in ("n", "win", "avg_r", "pf")}
         pstats[key] = st
         by_pattern.append(st)
     for key in bear_keys:
@@ -657,6 +674,10 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
     all_trades = [x for v in trades.values() for x in v]
     overall = stats_from(all_trades)
     overall["curve"] = curve(all_trades)
+    by_regime = {}
+    for nm, flag in (("healthy", True), ("weak", False)):
+        sub = stats_from([x for x in all_trades if x["regime_on"] == flag])
+        by_regime[nm] = {k: sub.get(k) for k in ("n", "win", "avg_r", "pf")}
     by_setup = []
     for k in ["Trend pullback", "Oversold bounce", "Breakout", "Swing", "Volume"]:
         st = stats_from(trades_by_setup.get(k, []))
@@ -679,6 +700,9 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
     for t, key, i, plan, setup, status, d in candidates:
         row = d.iloc[i]
         ps = pstats[key]
+        reg_st = ps["healthy"] if risk_on else ps["weak"]
+        edge_now = bool(reg_st.get("n", 0) >= A.get("min_trades_regime", 30) and
+                        (reg_st.get("avg_r") or -9) >= A["min_expectancy_r"])
         fam = PATTERNS[key][4]
         hist = stats_from(trades_by_stock.get((t, key), []))
         risk = plan["trigger"] - plan["stop"]
@@ -724,7 +748,8 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
             "rsi": round(float(row["rsi"]), 1), "volume_ratio": vp["ratio"], "volume": vp,
             "ema20": round(float(row["ema20"]), 3), "ema50": round(float(row["ema50"]), 3),
             "ema200": round(float(row["ema200"]), 3), "atr": round(float(row["atr"]), 3),
-            "_score": score, "edge_ok": ps["edge"],
+            "_score": score, "edge_ok": ps["edge"], "edge_now": edge_now,
+            "regime_stats": reg_st,
             "pattern_stats": {k: ps.get(k) for k in ("n", "win", "avg_r", "pf")},
             "stock_stats": {k: hist.get(k) for k in ("n", "win", "avg_r")},
             "reasons": reasons, "candles": candles(d), "warrants": [],
@@ -749,7 +774,9 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
         score = int(round(max(0, min(100, score))))
         s["score"] = score
         s["grade"] = "A" if score >= 75 else "B" if score >= 60 else "C"
-        s["alert"] = bool(s["edge_ok"] and score >= A["min_score"])
+        s["alert"] = bool(s["edge_ok"] and s["edge_now"] and score >= A["min_score"])
+        if s["edge_ok"] and not s["edge_now"]:
+            s["reasons"].insert(0, "Stand aside: this setup has no edge in the current market regime (backtest)")
         s["position"] = position_size(s["trigger"], s["stop"], ACC["capital"],
                                       ACC["risk_pct"] * (1 if risk_on else 0.5), ACC["max_position_pct"])
         for w in warrants_by_mother.get(s["ticker"], []):
@@ -760,6 +787,13 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
                 print(f"warrant {w.get('code')}: {e}", file=sys.stderr)
         signals.append(s)
     signals.sort(key=lambda s: (s["alert"], s["score"]), reverse=True)
+    cap, seen = int(A.get("max_alerts_per_sector", 2)), {}
+    for s in signals:                       # correlated bets count as one: max N alerts per sector
+        if s["alert"]:
+            seen[s["sector"]] = seen.get(s["sector"], 0) + 1
+            if seen[s["sector"]] > cap and s["sector"] != "Other":
+                s["alert"] = False
+                s["reasons"].insert(0, f"Skipped: {cap} stronger {s['sector']} setups already flagged (avoid stacking one bet)")
 
     watch_warrants = []
     for mother, ws in warrants_by_mother.items():
@@ -781,7 +815,7 @@ def run(data: dict[str, pd.DataFrame], index_df: pd.DataFrame | None = None) -> 
         "regime": regime, "market": market, "stocks": rows,
         "signals": signals, "warnings": warnings, "exits": exits,
         "warrants": watch_warrants,
-        "backtest": {"overall": overall, "by_pattern": by_pattern, "by_setup": by_setup,
+        "backtest": {"overall": overall, "by_regime": by_regime, "by_pattern": by_pattern, "by_setup": by_setup,
                      "period": S["history_period"], "stocks": len(data)},
     }
 
@@ -1110,10 +1144,23 @@ def main():
         import playbook as PB
         PB.build(res, data, {"stocks": {}}, sys.modules[__name__])
     (ROOT / "signals.json").write_text(json.dumps(res, separators=(",", ":"), default=str), encoding="utf-8")
+    try:
+        import takeoff
+        takeoff.run_safely(res, data, sys.modules[__name__])
+    except Exception as e:
+        print(f"takeoff scanner skipped: {e}", file=sys.stderr)
+    (ROOT / "signals.json").write_text(json.dumps(res, separators=(",", ":"), default=str), encoding="utf-8")
     n_alert = sum(s["alert"] for s in res["signals"])
     print(f"Scanned {res['scanned']} stocks · {len(res['signals'])} setups · {n_alert} alerts · data {res['data_date']}")
     if "--no-send" not in sys.argv:
         send_telegram(telegram_text(res, os.environ.get("APP_URL")))
+        try:
+            import takeoff
+            tmsg = takeoff.telegram_text(res.get("takeoff") or {})
+            if tmsg:
+                send_telegram([tmsg])
+        except Exception as e:
+            print(f"takeoff alert skipped: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":
