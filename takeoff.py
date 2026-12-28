@@ -26,9 +26,9 @@ TARGET, STOP_MAX, STOP_MIN, HOLD, GAP = 0.20, 0.10, 0.05, 20, 0.03   # +20% targ
 GATE = {"n": 25, "stocks": 12, "avg_ret": 0.5, "pf": 1.3, "win": 45.0, "half_n": 6}
 HEALTHY = 45.0                                            # breadth (% above 50-day average) that counts as a healthy market
 GRID_MOMENTUM = {"vr3": [1.5, 2.0, 3.0], "brk": [False, True], "lo60": [0.15, 0.30], "volexp": [1.0, 1.3],
-                 "px": [2.0, 5.0], "rank20": [0.70, 0.85], "sec": [0.0, 0.6]}
+                 "px": [2.0, 5.0], "rank20": [0.70, 0.85], "sec": [0.0, 0.6], "candle": [False, True]}
 GRID_OVERSOLD = {"rsi": [30, 35], "drop": [0.25, 0.35, 0.45], "vr3": [0.0, 1.0, 1.5], "bounce": [False, True],
-                 "px": [1.0, 3.0]}
+                 "px": [1.0, 3.0], "candle": [False, True]}
 FAMILIES = (("momentum", GRID_MOMENTUM, True), ("oversold", GRID_OVERSOLD, False))   # (name, grid, needs healthy market)
 
 
@@ -57,11 +57,15 @@ def _fires(f: pd.DataFrame, p: dict) -> pd.Series:
             (f["px"] <= p["px"]) & (f["px"] >= 0.20)
         if p["bounce"]:
             m &= f["r1"] > 0
+        if p["candle"]:
+            m &= f["candle"]
         return m.fillna(False)
     m = (f["vr3"] >= p["vr3"]) & (f["lo60"] >= p["lo60"]) & (f["volexp"] >= p["volexp"]) & \
         (f["px"] <= p["px"]) & (f["rank20"] >= p["rank20"]) & (f["px"] >= 0.20) & (f["secrank"] >= p["sec"])
     if p["brk"]:
         m &= f["brk"]
+    if p["candle"]:
+        m &= f["candle"]
     return m.fillna(False)
 
 
@@ -107,7 +111,12 @@ def _passes(s: dict, halves: list | None = None) -> bool:
                 s.get("win", 0) >= GATE["win"])
 
 
-def _reasons(row, p: dict) -> list[str]:
+def _candle_names(SC, d: pd.DataFrame) -> list[str]:
+    return [label for key, (label, direction, _, fn, fam) in SC.PATTERNS.items()
+            if direction == "bull" and fam == "Candlestick" and bool(fn(d).fillna(False).iat[-1])]
+
+
+def _reasons(row, p: dict, candles: list[str] | None = None) -> list[str]:
     out = []
     if p["fam"] == "oversold":
         out += [f"Oversold: RSI {row['rsi']:.0f}, {abs(row['fromhi']) * 100:.0f}% below its 60-day high",
@@ -126,6 +135,8 @@ def _reasons(row, p: dict) -> list[str]:
             out.append("Closed above its 20-day high")
         if p.get("sec", 0) > 0:
             out.append(f"Its sector is in the top {100 - row['secrank'] * 100:.0f}% for 20-day strength")
+    if p.get("candle") and candles:
+        out.append("Candlestick confirmation today: " + ", ".join(candles))
     return out
 
 
@@ -133,6 +144,12 @@ def build(res: dict, data: dict, SC, PB) -> dict:
     names, sectors = SC.CFG["universe"], SC.CFG.get("sectors", {})
     frames = {t: SC.add_indicators(raw) for t, raw in data.items() if len(raw) >= 300}
     feats = {t: features(d) for t, d in frames.items()}
+    for t, d in frames.items():                       # a bullish candlestick pattern on the signal day (the app's own detectors)
+        hit = pd.Series(False, index=d.index)
+        for key, (label, direction, _, fn, fam) in SC.PATTERNS.items():
+            if direction == "bull" and fam == "Candlestick":
+                hit |= fn(d).fillna(False).astype(bool)
+        feats[t]["candle"] = hit
     # market condition through history: % of stocks above their 50-day EMA
     above = pd.DataFrame({t: (d["close"] > d["ema50"]).astype(float).where(d["ema50"].notna()) for t, d in frames.items()})
     breadth = (above.mean(axis=1) * 100).where(above.count(axis=1) >= 30)
@@ -147,7 +164,7 @@ def build(res: dict, data: dict, SC, PB) -> dict:
         f["rank20"] = r20[t]
         f["secrank"] = secr[sec_of[t]].reindex(f.index) if sec_of[t] != "Other" else 1.0
         f["healthy"] = healthy_s.reindex(f.index).fillna(True)
-        feats[t] = f.where(f["value20"] >= floor / 2).assign(healthy=f["healthy"])
+        feats[t] = f.where(f["value20"] >= floor / 2).assign(healthy=f["healthy"], candle=f["candle"])
     dates = sorted(set().union(*[f.index for f in feats.values()]))
     cut_a, cut_b, first = dates[int(len(dates) * 0.6)], dates[-1], dates[210]
     mid = cut_a + (cut_b - cut_a) / 2
@@ -220,7 +237,8 @@ def build(res: dict, data: dict, SC, PB) -> dict:
             "ticker": t, "code": t.replace(".KL", ""), "name": names.get(t, t), "sector": sectors.get(t, "Other"),
             "family": p["fam"], "close": round(e, 3), "stop": round(stop, 3), "target": round(e * (1 + TARGET), 3),
             "risk_pct": round((e / stop - 1) * 100, 1), "position": pos,
-            "reasons": _reasons(row, p), "backtest_test": test})
+            "reasons": _reasons(row, p, _candle_names(SC, frames[t]) if p.get("candle") else None),
+            "backtest_test": test})
     out["signals"].sort(key=lambda s: s["position"]["cost_rm"], reverse=True)
     return out
 
