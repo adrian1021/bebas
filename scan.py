@@ -1145,6 +1145,11 @@ def main():
         PB.build(res, data, {"stocks": {}}, sys.modules[__name__])
     (ROOT / "signals.json").write_text(json.dumps(res, separators=(",", ":"), default=str), encoding="utf-8")
     try:
+        import newslog
+        print(f"news log: {newslog.append(res, str(res.get('data_date')))} new headlines saved")
+    except Exception as e:
+        print(f"news log skipped: {e}", file=sys.stderr)
+    try:
         import takeoff
         takeoff.run_safely(res, data, sys.modules[__name__])
     except Exception as e:
