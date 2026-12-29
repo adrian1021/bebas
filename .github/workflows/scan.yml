@@ -3,7 +3,7 @@ name: Daily scan
 on:
   schedule:
     # 10:20 UTC = 6:20 pm Malaysia time, Monday to Friday (Bursa closes 5:00 pm)
-    - cron: "20 10 * * 1-5"
+    - cron: "37 9 * * 1-5"
   workflow_dispatch:
     inputs:
       research:
